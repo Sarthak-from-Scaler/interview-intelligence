@@ -14,6 +14,7 @@ import warnings; warnings.filterwarnings('ignore')
 SRC = os.path.expanduser('~/Downloads')
 XLSX = os.path.join(SRC, 'Scaler Interview Experiences Acad X DSML 2025 (2).xlsx')
 CO   = os.path.join(SRC, 'CO Internal Applications 2025 (2).csv')
+CO_YOE = os.path.join(SRC, 'CO Placement Master Sheet Apr 2026 (5).csv')
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 VOLUME_CUT = {'Academy': 180, 'DSML': 100, 'DevOps': 45, 'AIML': 9}
@@ -120,9 +121,25 @@ def round_type(s):
     if 'introduct' in s or 'screening' in s or 'introductory' in s: return 'Screening/Intro'
     return 'Other'
 
+YOE_BANDS = [('Fresher', 0, 0), ('<3 yrs', 0.01, 3.0), ('3–7 yrs', 3.01, 7.0), ('7+ yrs', 7.01, 99)]
+def yoe_band(y):
+    if pd.isna(y): return None
+    for label, lo, hi in YOE_BANDS:
+        if lo <= y <= hi: return label
+    return None
+
 def load():
     co = pd.read_csv(CO); co['job_profile_id'] = co['job_profile_id'].astype(str)
     rtmap = co.groupby('job_profile_id')['role_type'].agg(lambda s: s.mode().iloc[0]).to_dict()
+    jfmap = co.groupby('job_profile_id')['job_function'].agg(lambda s: s.mode().iloc[0] if s.notna().any() else None).to_dict()
+
+    # YoE lookup: user_id → tech_yoe from CO Placement Master Sheet
+    co_yoe = pd.read_csv(CO_YOE, usecols=['User ID', 'Tech YOE'])
+    co_yoe.columns = ['userid', 'tech_yoe']
+    co_yoe['userid'] = co_yoe['userid'].astype(str)
+    co_yoe = co_yoe.dropna(subset=['tech_yoe']).drop_duplicates('userid')
+    yoe_lookup = co_yoe.set_index('userid')['tech_yoe'].to_dict()
+
     specs = {'Academy': ('Questions | Academy', 'Status', 'Round'),
              'DSML': ('Questions | DSML', 'Final Status', '# Round - Name'),
              'DevOps': ('Questions | DevOps', 'Status', '# Round - Name'),
@@ -142,6 +159,9 @@ def load():
                                 'clear': d.get(sc).apply(norm_status), 'blob': blob}))
     q = pd.concat(fr, ignore_index=True)
     q['role_type'] = q['jobid'].map(rtmap)
+    q['job_function'] = q['jobid'].map(jfmap)
+    q['tech_yoe'] = q['userid'].map(yoe_lookup)
+    q['yoe_band'] = q['tech_yoe'].apply(yoe_band)
     q['rnum'] = q['roundraw'].apply(round_num); q['rtype'] = q['roundraw'].apply(round_type)
     q['quarter'] = q['date'].dt.to_period('Q').astype(str)
     q['bucket'] = q.apply(lambda r: classify(r.program, r.blob), axis=1)
@@ -154,8 +174,8 @@ def trend_label(vals):
     v = [x for x in vals if x is not None]
     if len(v) < 2: return 'n/a'
     net = v[-1] - v[0]
-    if len(v) == 2:   # 2-quarter series (DevOps): direction only, no volatility detection
-        return 'rising' if net >= 2 else 'falling' if net <= -2 else 'flat'
+    if len(v) == 2:   # only 2 quarters (e.g. DevOps): too little history to assert a durable trend
+        return 'new'
     steps = [v[i+1] - v[i] for i in range(len(v)-1)]
     last = steps[-1]
     mid = v[1:-1]
@@ -170,32 +190,76 @@ def trend_label(vals):
 
 # ---------------------------------------------------------------- examples
 def clean_examples(sub, cap=6):
-    seen, out = set(), []
     # noise filter: bare links / assignment-link stubs / too short
     cand = sub[~sub['q'].str.contains(r'assignment link|^\s*link\s*$|click here|^http', case=False, regex=True, na=False)]
     cand = cand[cand['q'].str.len() >= 20]
-    # interleave a rejected-first ordering so failures are visible, then fill
-    for _, r in pd.concat([cand[cand.clear == 0], cand[cand.clear == 1]]).iterrows():
-        key = re.sub(r'\s+', ' ', str(r['q']).lower()).strip()[:80]
-        if key in seen: continue
-        seen.add(key)
-        txt = re.sub(r'\s+', ' ', str(r['q'])).strip()
-        out.append({'q': txt[:240] + ('…' if len(txt) > 240 else ''),
-                    'outcome': 'cleared' if r['clear'] == 1 else 'rejected'})
-        if len(out) >= cap: break
-    return out
+    seen = set()
+    def collect(df):
+        out = []
+        for _, r in df.iterrows():
+            key = re.sub(r'\s+', ' ', str(r['q']).lower()).strip()[:80]
+            if key in seen: continue
+            seen.add(key)
+            txt = re.sub(r'\s+', ' ', str(r['q'])).strip()
+            out.append({'q': txt[:240] + ('…' if len(txt) > 240 else ''),
+                        'outcome': 'cleared' if r['clear'] == 1 else 'rejected'})
+        return out
+    rejected = collect(cand[cand.clear == 0])
+    cleared = collect(cand[cand.clear == 1])
+    # balanced split: up to half from each side so instructors can compare a passing
+    # vs failing answer on the same topic; backfill from whichever side has more.
+    half = cap // 2
+    take_clr = min(len(cleared), half)
+    take_rej = min(len(rejected), cap - take_clr)
+    if take_clr + take_rej < cap:
+        take_clr = min(len(cleared), cap - take_rej)
+    rej, clr = rejected[:take_rej], cleared[:take_clr]
+    out = []
+    for i in range(max(len(rej), len(clr))):   # interleave rejected/cleared
+        if i < len(rej): out.append(rej[i])
+        if i < len(clr): out.append(clr[i])
+    return out[:cap]
 
 # ---------------------------------------------------------------- per program
-def build_program(ft, prog):
-    sub = ft[ft.program == prog]
-    n_total = len(sub)
-    overall_clear = round(sub['clear'].mean() * 100) if n_total else None
-    companies = int(sub['company'].nunique())
+SOLID_MIN = 3         # a view needs >=3 well-sampled (non-low) buckets to draw a focus zone
+def compute_cuts(bkts):
+    """Median-based quadrant split, computed over SOLID (non-low-sample) buckets ONLY so a
+    handful of 1-question buckets can't drag the median and invert a strength into a 'weakness'.
+    Returns (None, None) when fewer than SOLID_MIN solid buckets exist — the view is too thin to
+    rank, and the caller/template suppresses the focus zone rather than drawing one over noise."""
+    solid = [b for b in bkts if not b['lowSample']]
+    if len(solid) < SOLID_MIN:
+        return None, None
+    med_vol = int(round(float(np.median([b['volume'] for b in solid]))))
+    med_clr = int(round(float(np.median([b['clear_rate'] for b in solid]))))
+    return med_vol, med_clr
+
+COMPANY_MIN_Q = 100   # min CLASSIFIED questions for a company to earn its own filter pill
+def clean_company(c):
+    """Tidy raw employer strings for display: 'HSBC _ India' -> 'HSBC India', 'FinBox_' -> 'FinBox'."""
+    c = re.sub(r'\s*_\s*', ' ', str(c))
+    return re.sub(r'\s+', ' ', c).strip()
+
+def compute_rounds(sub):
+    """Compute by-round and by-type rejection rates for a subset.
+    'low' flags cells below MIN_N questions — same directional-only guardrail as buckets."""
+    rr = sub[sub.rnum.notna()]
+    by_num = {r: {'n': int(x.shape[0]), 'rej': round((1 - x.clear.mean()) * 100), 'low': bool(x.shape[0] < MIN_N)}
+              for r, x in rr.groupby('rnum') if r in ('R1', 'R2', 'R3', 'R4')}
+    by_type = {t: {'n': int(x.shape[0]), 'rej': round((1 - x.clear.mean()) * 100), 'low': bool(x.shape[0] < MIN_N)}
+               for t, x in sub[sub.rtype != 'Other'].groupby('rtype')}
+    return {'byNum': by_num, 'byType': by_type}
+
+def compute_buckets(sub):
+    """Compute bucket stats for any subset of rows (program must already be filtered)."""
+    if len(sub) == 0:
+        return []
     qtot = sub.groupby('quarter').size()
     buckets = []
     for b, g in sub.groupby('bucket'):
         if b == 'Other / mixed': continue
-        vol = len(g); rej = int((g.clear == 0).sum())
+        vol = len(g)
+        rej = int((g.clear == 0).sum())
         clr = round(g['clear'].mean() * 100)
         di = int(g.apply(lambda r: f"{r.jobid}|{r.userid}", axis=1).nunique())
         shares = [round(((sub[(sub.bucket == b) & (sub.quarter == qq)].shape[0]) /
@@ -203,33 +267,116 @@ def build_program(ft, prog):
         rn = g['rnum'].dropna()
         roundPeak = rn.mode().iloc[0] if len(rn) else None
         depth = round(vol / di, 2) if di else None
+        low = bool(vol < MIN_N or di < MIN_INTERVIEWS)
+        tl = trend_label(shares)
+        if low: tl = 'n/a'   # don't assert a rising/falling direction on a low-sample bucket
         buckets.append({'name': b, 'volume': vol, 'clear_rate': clr, 'failed': rej,
                         'n': vol, 'distinctInterviews': di, 'depth': depth,
-                        'lowSample': bool(vol < MIN_N or di < MIN_INTERVIEWS),
-                        'trend': {'q': shares, 'label': trend_label(shares)},
+                        'lowSample': low,
+                        'trend': {'q': shares, 'label': tl},
                         'roundPeak': roundPeak,
                         'examples': clean_examples(g)})
     buckets.sort(key=lambda x: -x['failed'])
-    # per-program cutoffs = median split over meaningful buckets (self-calibrating, not hand-picked)
-    shown = [b for b in buckets if b['volume'] >= 20] or buckets
-    med_vol = int(round(float(np.median([b['volume'] for b in shown])))) if shown else 50
-    med_clr = int(round(float(np.median([b['clear_rate'] for b in shown])))) if shown else 40
+    return buckets
+
+def build_program(ft, prog):
+    sub = ft[ft.program == prog]
+    n_total = len(sub)
+    overall_clear = round(sub['clear'].mean() * 100) if n_total else None
+    companies = int(sub['company'].nunique())
+
+    buckets = compute_buckets(sub)
+    classified = sum(b['volume'] for b in buckets)   # questions placed on the topic map (excludes Other/mixed)
+
+    # per-program cutoffs = median split over SOLID buckets (same rule as filtered views)
+    med_vol, med_clr = compute_cuts(buckets)
+    if med_vol is None:               # only happens for tiny programs (AIML, which isn't charted)
+        med_vol, med_clr = 50, 40
+
     # rounds
-    rr = sub[sub.rnum.notna()]
-    by_num = {r: {'n': int(x.shape[0]), 'rej': round((1 - x.clear.mean()) * 100)}
-              for r, x in rr.groupby('rnum') if r in ('R1', 'R2', 'R3', 'R4')}
-    by_type = {t: {'n': int(x.shape[0]), 'rej': round((1 - x.clear.mean()) * 100)}
-               for t, x in sub[sub.rtype != 'Other'].groupby('rtype')}
+    rounds = compute_rounds(sub)
+
+    # YoE band views — minimum 50 rows per band to be surfaced as a pill
+    yoe_views = {}
+    yoe_bands_present = []
+    yoe_shares = {}
+    for band, lo, hi in YOE_BANDS:
+        band_sub = sub[sub.yoe_band == band]
+        if len(band_sub) >= 50:
+            bkts = compute_buckets(band_sub)
+            if bkts:
+                vc, cc = compute_cuts(bkts)
+                yoe_views[band] = {'buckets': bkts, 'volumeCut': vc, 'clearCut': cc, 'rounds': compute_rounds(band_sub)}
+                yoe_bands_present.append(band)
+                yoe_shares[band] = round(len(band_sub) / n_total * 100)
+
+    # Role (job_function) views — minimum 50 rows, sorted by volume descending
+    role_views = {}
+    role_families_present = []
+    role_shares = {}
+    role_candidates = []
+    for role, role_sub in sub[sub.job_function.notna()].groupby('job_function'):
+        if len(role_sub) < 50:
+            continue
+        bkts = compute_buckets(role_sub)
+        if bkts:
+            role_candidates.append((role, role_sub, bkts))
+    role_candidates.sort(key=lambda x: -len(x[1]))  # highest volume first
+    for role, role_sub, bkts in role_candidates:
+        vc, cc = compute_cuts(bkts)
+        role_views[role] = {'buckets': bkts, 'volumeCut': vc, 'clearCut': cc, 'rounds': compute_rounds(role_sub)}
+        role_families_present.append(role)
+        role_shares[role] = round(len(role_sub) / n_total * 100)
+
+    # Company views — min COMPANY_MIN_Q questions AND MIN_INTERVIEWS distinct interviews (so a pill
+    # reflects several candidates, not one big debrief), names cleaned, sorted by volume descending.
+    company_views = {}
+    company_present = []
+    company_shares = {}
+    company_candidates = []
+    csub = sub[sub.company.notna()].copy()
+    csub['company_clean'] = csub.company.map(clean_company)
+    for comp, comp_sub in csub.groupby('company_clean'):
+        bkts = compute_buckets(comp_sub)
+        classified_q = sum(b['volume'] for b in bkts)              # exclude Other/mixed from the gate
+        n_solid = sum(1 for b in bkts if not b['lowSample'])
+        di = comp_sub.apply(lambda r: f"{r.jobid}|{r.userid}", axis=1).nunique()
+        # gate on CLASSIFIED questions (not raw), enough distinct interviews, AND enough solid
+        # buckets to draw a non-degenerate topic map — else the view is noise dressed as signal.
+        if classified_q < COMPANY_MIN_Q or di < MIN_INTERVIEWS or n_solid < SOLID_MIN:
+            continue
+        if bkts:
+            company_candidates.append((comp, comp_sub, bkts))
+    company_candidates.sort(key=lambda x: -len(x[1]))  # highest volume first
+    for comp, comp_sub, bkts in company_candidates:
+        vc, cc = compute_cuts(bkts)
+        company_views[comp] = {'buckets': bkts, 'volumeCut': vc, 'clearCut': cc, 'rounds': compute_rounds(comp_sub)}
+        company_present.append(comp)
+        company_shares[comp] = round(len(comp_sub) / n_total * 100)
+
+    # YoE coverage note (for self-check)
+    yoe_coverage = round(sub['yoe_band'].notna().mean() * 100, 1)
+
     return {'kpis': {'questions': n_total, 'clear': overall_clear, 'companies': companies,
-                     'volumeCut': med_vol, 'clearCut': med_clr},
-            'buckets': buckets, 'rounds': {'byNum': by_num, 'byType': by_type}}
+                     'classified': classified, 'volumeCut': med_vol, 'clearCut': med_clr},
+            'buckets': buckets, 'rounds': rounds,
+            'yoe_views': yoe_views, 'yoe_bands': yoe_bands_present, 'yoe_shares': yoe_shares,
+            'role_views': role_views, 'role_families': role_families_present, 'role_shares': role_shares,
+            'company_views': company_views, 'company_names': company_present, 'company_shares': company_shares,
+            '_yoe_coverage': yoe_coverage}
 
 def funnel(co, prog):
     c = co[(co['program'] == prog) & (co['role_type'] == 'Full Time')]
     if not len(c):  # some programs may label differently; fall back to contains
         c = co[(co['program'].str.contains(prog, case=False, na=False)) & (co['role_type'] == 'Full Time')]
-    return {'applied': int(c['applications'].sum()), 'shortlisted': int(c['shortlisted'].sum()),
-            'interviewed': int(c['interviewed'].sum()), 'offers': int(c['offers'].sum())}
+    # UNIQUE learners per stage, not application events. The source has one row per
+    # application and learners apply to ~13 companies each, so summing the columns gave
+    # event totals (offers/applied collapsed to <1%). Count distinct user_id per stage.
+    u = lambda mask: int(c[mask]['user_id'].nunique())
+    return {'applied': int(c['user_id'].nunique()),
+            'shortlisted': u(c['shortlisted'] > 0),
+            'interviewed': u(c['interviewed'] > 0),
+            'offers': u(c['offers'] > 0)}
 
 # ---------------------------------------------------------------- main
 def main():
@@ -255,9 +402,11 @@ def main():
         other = (sub.bucket == 'Other / mixed').sum()
         fails_ok = all(b['failed'] == int(ft[(ft.program == p) & (ft.bucket == b['name'])].pipe(lambda x: (x.clear == 0).sum()))
                        for b in data['programs'][p]['buckets'])
+        d = data['programs'][p]
         print(f"  {p}: scored={len(sub)} (exp {exp[p]} {'OK' if len(sub)==exp[p] else 'MISMATCH'}) | "
               f"buckets+other={bsum+other}=={len(sub)} {'OK' if bsum+other==len(sub) else 'BAD'} | "
-              f"Other={other} ({round(other/len(sub)*100,1)}%) | failed exact={'OK' if fails_ok else 'BAD'}")
+              f"Other={other} ({round(other/len(sub)*100,1)}%) | failed exact={'OK' if fails_ok else 'BAD'} | "
+              f"YoE cov={d['_yoe_coverage']}% | roles={d['role_families']} | yoe_bands={d['yoe_bands']} | companies={d['company_names']}")
     total_other = (ft.bucket == 'Other / mixed').mean() * 100
     print(f"  overall Other/mixed: {round(total_other,1)}%")
 

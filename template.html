@@ -11,7 +11,7 @@
   --text:#1f1f1d; --muted:#6b6a64; --faint:#9b9a92;
   --acad:#2563eb; --dsml:#0d9488; --devops:#ea580c; --aiml:#7c3aed;
   --good:#15803d; --bad:#b4252b; --warn:#b45309; --focus:#fde8e4;
-  --t-rise:#2f9e44; --t-fall:#d23b3b; --t-flat:#d9a02a; --t-vol:#8a8a82;
+  --t-rise:#2f9e44; --t-fall:#d23b3b; --t-flat:#d9a02a; --t-vol:#8a8a82; --t-new:#5b7fa6;
   --radius:12px;
 }
 @media (prefers-color-scheme: dark){
@@ -19,7 +19,7 @@
     --text:#ececea; --muted:#a3a299; --faint:#75746d;
     --acad:#60a5fa; --dsml:#2dd4bf; --devops:#fb923c; --aiml:#a78bfa;
     --good:#4ade80; --bad:#f87171; --warn:#fbbf24; --focus:#3a1f1a;
-    --t-rise:#4ade80; --t-fall:#f87171; --t-flat:#fbbf24; --t-vol:#a3a299; }
+    --t-rise:#4ade80; --t-fall:#f87171; --t-flat:#fbbf24; --t-vol:#a3a299; --t-new:#84a9d4; }
 }
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);
@@ -84,6 +84,13 @@ h1{font-size:22px;font-weight:600;margin:0 0 4px}
 @media(max-width:760px){.aiml-split{grid-template-columns:1fr}}
 .aiml-col h3{font-size:13px;margin:0 0 8px}
 .aiml-col.c h3{color:var(--good)}.aiml-col.r h3{color:var(--bad)}
+.frow{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-bottom:7px;font-size:12px}
+.flab{color:var(--muted);min-width:74px;flex:none;font-size:11px;text-transform:uppercase;letter-spacing:.03em}
+.fpill{appearance:none;border:1px solid var(--line2);background:transparent;color:var(--muted);
+  font-size:11px;font-weight:500;padding:3px 10px;border-radius:20px;cursor:pointer;transition:border-color .12s}
+.fpill:hover{border-color:var(--prog);color:var(--text)}
+.fpill.factive{background:var(--prog);border-color:var(--prog);color:#fff;font-weight:600}
+.fpct{opacity:.65;font-weight:400}
 </style>
 </head>
 <body>
@@ -102,17 +109,68 @@ const css = v => getComputedStyle(document.body).getPropertyValue(v).trim();
 const PROGS = Object.keys(DATA.programs);
 let chart = null, active = PROGS[0];
 
+const filterState = {};
+PROGS.forEach(p => { filterState[p] = {yoe:'All', role:'All', company:'All'}; });
+
+function getActiveView(pr) {
+  const fs = filterState[active];
+  if (fs.yoe !== 'All' && pr.yoe_views && pr.yoe_views[fs.yoe]) return pr.yoe_views[fs.yoe];
+  if (fs.role !== 'All' && pr.role_views && pr.role_views[fs.role]) return pr.role_views[fs.role];
+  if (fs.company !== 'All' && pr.company_views && pr.company_views[fs.company]) return pr.company_views[fs.company];
+  return {buckets: pr.buckets, volumeCut: pr.kpis.volumeCut, clearCut: pr.kpis.clearCut, rounds: pr.rounds};
+}
+
+function setFilter(key, val) {
+  const fs = filterState[active];
+  fs.yoe = 'All'; fs.role = 'All'; fs.company = 'All';   // filters are mutually exclusive
+  fs[key] = val;
+  const pr = DATA.programs[active];
+  document.getElementById('filters').innerHTML = renderFilters(pr);
+  const view = getActiveView(pr);
+  drawChart(pr, view);
+  renderRounds(view.rounds);
+  renderTrend(pr, view.buckets);
+  document.getElementById('drill').innerHTML = '<div class="hint">Click a bubble to see the real questions asked in that topic.</div>';
+}
+
+function renderFilters(pr) {
+  const fs = filterState[active];
+  const esc = s => String(s).replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+  const pill = (label, key, val) =>
+    `<button class="fpill${fs[key]===val?' factive':''}" onclick="setFilter('${key}','${esc(val)}')">${label}</button>`;
+  let html = '';
+  if (pr.yoe_bands && pr.yoe_bands.length > 1) {
+    html += `<div class="frow"><span class="flab">Experience</span>`
+      + pill('All','yoe','All')
+      + pr.yoe_bands.map(b => pill(`${b} <span class="fpct">(${(pr.yoe_shares||{})[b]}%)</span>`,'yoe',b)).join('')
+      + `</div>`;
+  }
+  if (pr.role_families && pr.role_families.length > 1) {
+    html += `<div class="frow"><span class="flab">Role</span>`
+      + pill('All','role','All')
+      + pr.role_families.map(r => pill(`${r} <span class="fpct">(${(pr.role_shares||{})[r]}%)</span>`,'role',r)).join('')
+      + `</div>`;
+  }
+  if (pr.company_names && pr.company_names.length >= 1) {
+    html += `<div class="frow"><span class="flab">Company</span>`
+      + pill('All','company','All')
+      + pr.company_names.map(c => pill(`${escapeHtml(c)} <span class="fpct">(${(pr.company_shares||{})[c]}%)</span>`,'company',c)).join('')
+      + `</div>`;
+  }
+  if (html) html += `<div style="font-size:11px;color:var(--faint);margin:1px 0 5px">One lens at a time — selecting a filter resets the others.</div>`;
+  return html;
+}
+
 const M = DATA.meta;
 document.getElementById('scope').textContent =
-  'Full-time roles only. “Clear-rate” = share of questions on a topic that were answered in rounds the learner cleared (per-question). Bubble size = learners tripped up (failed attempts).';
-document.getElementById('badge').innerHTML =
-  `<b>Data window:</b> Aug 2025 – 16 Jun 2026 <span>·</span> 2026 Q2 partial <span>·</span> <b>refreshed 23 Jun 2026</b> <span>·</span> built from interview-experience capture + applications`;
+  'Full-time roles only. “Clear-rate” = share of a topic’s questions asked in rounds the learner ultimately cleared (a round-outcome proxy, not graded correctness). Bubble size = drill-depth (questions asked per interview).';
+// Data-window badge is set per-program inside render() from each program's actual date range.
 
 document.getElementById('foot').innerHTML =
   'Method &amp; caveats — Each record is one interview question, reviewer-tagged and bucketed deterministically from question text (~92% classified; the rest shown as unclassified and excluded from the map). '
  +'Clear-rate is a round-outcome proxy with genuine per-question signal (outcomes vary within ~20% of rounds); the per-interview rate runs ~5pts higher (e.g. Academy 37%→43%). '
- +'2026 Q2 is partial (through 16 Jun). Buckets below '+M.minN+' questions or '+M.minInterviews+' distinct interviews are greyed as “directional only”. DevOps spans 2 quarters; AIML is too new (1 employer) to trend. '
- +'Learner years-of-experience is not yet in the source data — a proper experience split will be added once captured (see note on each tab).';
+ +'The latest quarter is partial. Buckets below '+M.minN+' questions or '+M.minInterviews+' distinct interviews — and round cells below '+M.minN+' questions — are greyed as “directional only”. Trends need 3+ quarters; DevOps (2 quarters) and AIML are marked “new” rather than given a direction. '
+ +'Experience filter uses Tech YoE from the CO Placement Master Sheet (99%+ coverage), banded into Fresher / &lt;3 yrs / 3–7 yrs / 7+ yrs. Role filter uses the standardised job_function field from CO Internal Applications (100% coverage on scored questions).';
 
 const tabsEl = document.getElementById('tabs');
 PROGS.forEach(p=>{
@@ -135,37 +193,45 @@ function spark(vals, color){
 }
 
 function num(n){ return n.toLocaleString('en-US'); }
+const MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+function fmtD(iso){ const [y,m,d]=iso.split('-'); return (+d)+' '+MON[+m-1]+' '+y; }
 
 function render(){
   [...tabsEl.children].forEach(b=>b.classList.toggle('active', b.textContent===active));
   document.body.style.setProperty('--prog', css(PCOL[active]));
+  filterState[active] = {yoe:'All', role:'All', company:'All'};
   const pr = DATA.programs[active];
-  const view = document.getElementById('view');
-  if(active==='AIML'){ view.innerHTML = renderAIML(pr); return; }
+  const dr = pr.dateRange;
+  document.getElementById('badge').innerHTML =
+    `<b>Data window:</b> ${fmtD(dr[0])} – ${fmtD(dr[1])} <span>·</span> latest quarter partial <span>·</span> <b>refreshed 23 Jun 2026</b> <span>·</span> built from interview-experience capture + applications`;
+  const viewEl = document.getElementById('view');
+  if(active==='AIML'){ viewEl.innerHTML = renderAIML(pr); return; }
   const k=pr.kpis, f=k.funnel;
-  view.innerHTML = `
+  viewEl.innerHTML = `
    <div class="kpis">
-     <div class="kpi"><div class="lab">Questions analysed</div><div class="val">${num(k.questions)}</div><div class="sub">scored, full-time</div></div>
+     <div class="kpi"><div class="lab">Questions analysed</div><div class="val">${num(k.questions)}</div><div class="sub">${num(k.classified)} mapped to topics · ${num(k.questions-k.classified)} unclassified</div></div>
      <div class="kpi"><div class="lab">Overall clear-rate</div><div class="val">${k.clear}%</div><div class="sub">per-question</div></div>
      <div class="kpi"><div class="lab">Companies</div><div class="val">${k.companies}</div><div class="sub">distinct employers</div></div>
-     <div class="kpi" style="grid-column:span 2"><div class="lab">Full-time funnel</div>
+     <div class="kpi" style="grid-column:span 2"><div class="lab">Full-time funnel <span style="text-transform:none;color:var(--faint)">· unique learners</span></div>
        <div class="funnel">
          <span class="step"><span class="num">${num(f.applied)}</span> applied</span><span class="arw">→</span>
          <span class="step"><span class="num">${num(f.shortlisted)}</span> shortlisted</span><span class="arw">→</span>
          <span class="step"><span class="num">${num(f.interviewed)}</span> interviewed</span><span class="arw">→</span>
          <span class="step"><span class="num" style="color:var(--prog)">${num(f.offers)}</span> offers</span>
-       </div></div>
+       </div>
+       <div class="sub">${f.interviewed?Math.round(f.offers/f.interviewed*100):0}% offer rate among those interviewed</div></div>
    </div>
-   <div class="caveat" id="cav"></div>
    <div class="card">
      <h2>Topic priority map</h2>
-     <p class="cap">Lines are this program's <b>medians</b>, so the shaded <b>focus zone</b> = topics asked more than the typical topic <i>and</i> cleared worse than typical. Bubble <b>size</b> = drill-depth (questions per interview); <b>colour</b> = importance trend (↑ rising / ↓ falling / → flat / ↕ volatile). Click any bubble to read the real questions.</p>
+     <p class="cap">Lines are this program's <b>medians</b>, so the shaded <b>focus zone</b> = topics asked more than the typical topic <i>and</i> cleared worse than typical. Bubble <b>size</b> = drill-depth (questions per interview); <b>colour</b> = importance trend (↑ rising / ↓ falling / → flat / ↕ volatile / new = ≤2 quarters). Click any bubble to read the real questions.</p>
+     <div id="filters"></div>
      <div class="legend">
        <span><span class="dot" style="background:var(--t-rise)"></span>rising</span>
        <span><span class="dot" style="background:var(--t-fall)"></span>falling</span>
        <span><span class="dot" style="background:var(--t-flat)"></span>flat</span>
        <span><span class="dot" style="background:var(--t-vol)"></span>volatile</span>
        <span><span class="dot" style="border:1.5px solid var(--faint);background:transparent"></span>low sample</span>
+       <span><span class="dot" style="background:var(--t-new)"></span>new (≤2 quarters)</span>
        <span style="margin-left:auto">X = volume · Y = clear-rate · size = drill-depth · colour = trend</span>
      </div>
      <div class="chart-box"><canvas id="chart" role="img" aria-label="Topic priority map for ${active}"></canvas></div>
@@ -176,23 +242,28 @@ function render(){
    </div>
    <div class="card">
      <h2>What's getting more / less important</h2>
-     <p class="cap">Each topic's share of ${active}'s interview questions, by quarter (2025 Q3 → 2026 Q2; Q2 partial). Sparkline shows the full trajectory.</p>
+     <p class="cap">Each topic's share of ${active}'s interview questions, by quarter (latest quarter partial). Sparkline shows the full trajectory. Use the Experience / Role filters above to narrow the view.</p>
      <div id="trend"></div>
    </div>`;
-  document.getElementById('cav').innerHTML =
-    `<b>On experience:</b> senior-role interviews clear ~15pts higher than junior-role on the same topic, so these all-levels figures blend experience bands. A clean years-of-experience split will be added once that field is captured in the source data.`;
-  drawChart(pr); renderRounds(pr); renderTrend(pr);
+  document.getElementById('filters').innerHTML = renderFilters(pr);
+  const view = getActiveView(pr);
+  drawChart(pr, view); renderRounds(view.rounds); renderTrend(pr, view.buckets);
 }
 
-function drawChart(pr){
-  const cut=pr.kpis.volumeCut, faint=css('--faint');
+function drawChart(pr, view){
+  view = view || {buckets: pr.buckets, volumeCut: pr.kpis.volumeCut, clearCut: pr.kpis.clearCut, rounds: pr.rounds};
+  const buckets = view.buckets, cut = view.volumeCut, cCut = view.clearCut, faint=css('--faint');
+  const thin = (cut==null || cCut==null);   // too few solid buckets — suppress the focus zone
   const TC={rising:css('--t-rise'),falling:css('--t-fall'),flat:css('--t-flat'),
-            volatile:css('--t-vol'),'n/a':css('--t-flat')};
+            volatile:css('--t-vol'),'new':css('--t-new'),'n/a':css('--t-flat')};
   const depthR=d=>6+Math.max(0,Math.min(1,((d==null?1:d)-1.0)/1.7))*18; // 1.0→6px … 2.7→24px
-  const shown=pr.buckets.filter(b=>b.volume>=15);
+  const minVol = buckets===pr.buckets ? 15 : 5;
+  const shown=buckets.filter(b=>b.volume>=minVol);
+  const solidShown=shown.filter(b=>!b.lowSample);
+  const allNew = !thin && solidShown.length>0 && solidShown.every(b=>b.trend.label==='new');
   const ranked=[...shown].sort((a,b)=>b.failed-a.failed);
   const labelSet=new Set(ranked.slice(0,12).map(b=>b.name));
-  const ARROW={rising:'↑',falling:'↓',flat:'→',volatile:'↕','n/a':''};
+  const ARROW={rising:'↑',falling:'↓',flat:'→',volatile:'↕','new':'','n/a':''};
   const pts=shown.map(b=>({x:b.volume,y:b.clear_rate,r:depthR(b.depth),b,
      label:labelSet.has(b.name),col:TC[b.trend.label]||TC['n/a']}));
   const data={datasets:[{data:pts,
@@ -200,7 +271,11 @@ function drawChart(pr){
      borderColor:pts.map(p=>p.b.lowSample?faint:p.col),
      borderWidth:pts.map(p=>p.b.lowSample?1.5:1)}]};
   const zone={id:'zone',beforeDatasetsDraw(c){const ctx=c.ctx,x=c.scales.x,y=c.scales.y;
-     const xc=x.getPixelForValue(cut),y40=y.getPixelForValue(pr.kpis.clearCut);
+     if(thin){  // not enough solid buckets to rank — no focus zone, say so instead of faking one
+       ctx.save();ctx.fillStyle=faint;ctx.font='12px sans-serif';ctx.textAlign='center';
+       ctx.fillText('Sample too thin to rank topics — directional only; open a bubble for the real questions',(x.left+x.right)/2,y.top+16);
+       ctx.restore();return;}
+     const xc=x.getPixelForValue(cut),y40=y.getPixelForValue(cCut);
      ctx.save();ctx.fillStyle=css('--focus');ctx.globalAlpha=.7;
      ctx.fillRect(xc,y40,x.right-xc,y.bottom-y40);ctx.globalAlpha=1;
      ctx.strokeStyle='rgba(140,140,140,.5)';ctx.setLineDash([4,4]);ctx.lineWidth=1;
@@ -209,12 +284,14 @@ function drawChart(pr){
      ctx.setLineDash([]);ctx.fillStyle=faint;ctx.font='10px sans-serif';ctx.textAlign='right';
      ctx.fillText('focus zone',x.right-6,y.bottom-6);ctx.restore();}};
   const lab={id:'lab',afterDatasetsDraw(c){const ctx=c.ctx,x=c.scales.x,y=c.scales.y;
+     if(allNew){ctx.save();ctx.fillStyle=faint;ctx.font='10px sans-serif';ctx.textAlign='left';
+       ctx.fillText('trend: ≤2 quarters of data — all topics show as “new”',x.left+4,y.top+12);ctx.restore();}
      ctx.save();ctx.font='10px sans-serif';ctx.fillStyle=css('--text');ctx.textAlign='left';
      c.data.datasets[0].data.forEach(p=>{if(p.label){
        const t=((ARROW[p.b.trend.label]||'')+' '+p.b.name.replace(/^(DSA|SQL|Java|GenAI|ML) · /,'')).trim();
        ctx.fillText(t,x.getPixelForValue(p.x)+p.r+3,y.getPixelForValue(p.y)+3);}});ctx.restore();}};
   if(chart) chart.destroy();
-  const maxX=Math.max(...shown.map(b=>b.volume))*1.12;
+  const maxX=shown.length?Math.round(Math.max(...shown.map(b=>b.volume))*1.12):10;
   chart=new Chart(document.getElementById('chart'),{type:'bubble',data,
     options:{responsive:true,maintainAspectRatio:false,layout:{padding:{right:96,top:6}},
       onClick:(e,els)=>{if(els.length)renderDrill(pts[els[0].index].b);},
@@ -222,8 +299,8 @@ function drawChart(pr){
         return `${b.name}: ${b.volume} Qs · ${b.clear_rate}% clear · depth ${b.depth} · ${b.trend.label}`+(b.lowSample?' · low sample':'');}}}},
       scales:{x:{type:'linear',min:0,max:maxX,title:{display:true,text:'question volume'},
           grid:{display:false},ticks:{color:css('--muted')}},
-        y:{min:Math.max(0,Math.min(...shown.map(b=>b.clear_rate))-8),
-           max:Math.max(...shown.map(b=>b.clear_rate))+8,
+        y:{min:shown.length?Math.max(0,Math.min(...shown.map(b=>b.clear_rate))-8):0,
+           max:shown.length?Math.max(...shown.map(b=>b.clear_rate))+8:100,
            title:{display:true,text:'clear-rate %'},ticks:{color:css('--muted')},
            grid:{color:hexA(css('--line'),.6)}}}},
     plugins:[zone,lab]});
@@ -245,21 +322,22 @@ function renderDrill(b){
     <div class="qs">${qs||'<div class="hint">No clean example questions captured.</div>'}</div>`;
 }
 
-function renderRounds(pr){
-  const r=pr.rounds, el=document.getElementById('rounds');
+function renderRounds(rounds){
+  const r=rounds, el=document.getElementById('rounds');
   const order=['R1','R2','R3','R4'];
-  const nums=order.filter(k=>r.byNum[k]).map(k=>`
-    <div class="fl"><span class="rl">${k} reject</span>
-      <span class="bar" style="width:${r.byNum[k].rej*2.2}px"></span>
-      <span class="rv">${r.byNum[k].rej}%</span>
-      <span style="font-size:11px;color:var(--faint)">(${r.byNum[k].n}q)</span></div>`).join('');
+  const nums=order.filter(k=>r.byNum[k]).map(k=>{
+    const d=r.byNum[k];
+    return `<div class="fl"${d.low?' style="opacity:.4"':''}><span class="rl">${k} reject</span>
+      <span class="bar" style="width:${d.rej*2.2}px"></span>
+      <span class="rv">${d.rej}%</span>
+      <span style="font-size:11px;color:var(--faint)">(${d.n}q${d.low?', low n':''})</span></div>`;}).join('');
   const torder=['Assignment/Assessment','Technical','Screening/Intro','Managerial/HR'];
   const types=torder.filter(k=>r.byType[k]).map(k=>{
-    const t=r.byType[k], hot=k==='Assignment/Assessment'&&t.rej>=75;
-    return `<div class="fl"><span class="rl">${k.split('/')[0]}</span>
+    const t=r.byType[k], hot=k==='Assignment/Assessment'&&t.rej>=75&&!t.low;
+    return `<div class="fl"${t.low?' style="opacity:.4"':''}><span class="rl">${k.split('/')[0]}</span>
       <span class="bar" style="width:${t.rej*2.2}px;${hot?'opacity:1':''}"></span>
       <span class="rv">${t.rej}%</span> ${hot?'<span class="flag">kill zone</span>':''}
-      <span style="font-size:11px;color:var(--faint)">(${t.n}q)</span></div>`;}).join('');
+      <span style="font-size:11px;color:var(--faint)">(${t.n}q${t.low?', low n':''})</span></div>`;}).join('');
   el.innerHTML=`<h2>Where candidates get filtered</h2>
     <p class="cap">Rejection rate by round, then by round type.</p>
     <div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.03em;margin-bottom:2px">By round</div>${nums}
@@ -267,14 +345,16 @@ function renderRounds(pr){
     <div class="note">Early rounds and take-home assignments reject the most. Topics also cluster by round — open a bubble to see where each peaks.</div>`;
 }
 
-function renderTrend(pr){
+function renderTrend(pr, buckets){
+  buckets = buckets || pr.buckets;
   const prog=css(PCOL[active]);
-  const order={rising:0,falling:1,volatile:2,flat:3,'n/a':4};
-  const rows=[...pr.buckets].filter(b=>b.volume>=20)
+  const order={rising:0,falling:1,volatile:2,flat:3,'new':4,'n/a':5};
+  const minVol = buckets===pr.buckets ? 20 : 5;
+  const rows=[...buckets].filter(b=>b.volume>=minVol)
     .sort((a,b)=>(order[a.trend.label]-order[b.trend.label])|| (b.volume-a.volume))
     .slice(0,10);
   document.getElementById('trend').innerHTML=rows.map(b=>{
-    const col=b.trend.label==='rising'?css('--t-rise'):b.trend.label==='falling'?css('--t-fall'):b.trend.label==='volatile'?css('--t-vol'):css('--t-flat');
+    const col=b.trend.label==='rising'?css('--t-rise'):b.trend.label==='falling'?css('--t-fall'):b.trend.label==='volatile'?css('--t-vol'):b.trend.label==='new'?css('--t-new'):css('--t-flat');
     return `<div class="trend-row">
       <span class="tn">${b.name}</span>
       <span class="pill ${b.trend.label}">${b.trend.label}</span>
@@ -290,10 +370,12 @@ function renderAIML(pr){
    <div class="kpis">
      <div class="kpi"><div class="lab">Questions</div><div class="val">${k.questions}</div></div>
      <div class="kpi"><div class="lab">Clear-rate</div><div class="val">${k.clear}%</div></div>
-     <div class="kpi" style="grid-column:span 2"><div class="lab">Full-time funnel</div>
+     <div class="kpi" style="grid-column:span 2"><div class="lab">Full-time funnel <span style="text-transform:none;color:var(--faint)">· unique learners</span></div>
        <div class="funnel"><span class="step"><span class="num">${f.applied}</span> applied</span><span class="arw">→</span>
+       <span class="step"><span class="num">${f.shortlisted}</span> shortlisted</span><span class="arw">→</span>
        <span class="step"><span class="num">${f.interviewed}</span> interviewed</span><span class="arw">→</span>
-       <span class="step"><span class="num" style="color:var(--prog)">${f.offers}</span> offer</span></div></div>
+       <span class="step"><span class="num" style="color:var(--prog)">${f.offers}</span> offer</span></div>
+       <div class="sub">offer rate suppressed — only ${f.offers} offer in sample</div></div>
    </div>
    <div class="card"><h2>What AIML candidates face</h2>
      <p class="cap">Questions split by outcome — what they clear vs where they're rejected (RAG/ML coding, DL theory, ML system design).</p>
